@@ -100,6 +100,12 @@ func (c *Client) ReserveSessionDispatch(ctx context.Context, sessionID string, d
 // RevokeSessionDispatch fences an unused attempt. True proves its first
 // save did not commit and cannot commit later, so retrying the send is safe.
 // False does not prove acceptance: callers must preserve ambiguous outcomes.
+//
+// An unaccepted attempt may still have woken the runtime: Substrate can finish
+// a resume its caller abandoned. True therefore also re-arms idle work at the
+// Session's latest boundary when that boundary was already suspended with a
+// snapshot, so quiescence suspends the runtime again. A retry that reserves a
+// dispatch first keeps the runtime, and its turn supersedes the idle work.
 func (c *Client) RevokeSessionDispatch(ctx context.Context, sessionID string, dispatchID uuid.UUID, messageID string) (bool, error) {
 	var notAccepted bool
 	err := c.withTx(ctx, func(tx pgx.Tx) error {
@@ -119,7 +125,14 @@ func (c *Client) RevokeSessionDispatch(ctx context.Context, sessionID string, di
 		notAccepted, err = queryOne(ctx, tx, `
 			SELECT NOT EXISTS (SELECT 1 FROM session_task_event WHERE history_id = $1 AND message_id = $2)
 		`, pgx.RowTo[bool], session.HistoryID, messageID)
-		return err
+		if err != nil || !notAccepted {
+			return err
+		}
+		return execSQL(ctx, tx, `
+			UPDATE session_task_event SET quiescence_pending = TRUE, quiescence_executor_id = NULL
+			WHERE history_id = $1 AND published AND quiescence_pending = FALSE AND snapshot_uri IS NOT NULL
+			  AND sequence = (SELECT max(sequence) FROM session_task_event WHERE history_id = $1)
+		`, session.HistoryID)
 	})
 	return notAccepted, err
 }

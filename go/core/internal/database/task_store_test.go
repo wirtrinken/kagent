@@ -456,6 +456,80 @@ func TestRevokedContinuationWithSavedInputIsNotRetryable(t *testing.T) {
 	require.False(t, notAccepted, "revocation must not make persisted input retryable")
 }
 
+// An unaccepted continuation may have woken a suspended runtime: Substrate can
+// finish a resume whose caller gave up. Its revoke re-arms idle work at the
+// latest boundary, so quiescence suspends the runtime again instead of leaving
+// it running without a turn until the next message.
+func TestUnacceptedContinuationRearmsIdleSuspension(t *testing.T) {
+	client := NewClient(setupTestDB(t), "public")
+	ctx := t.Context()
+	sessionFixture(t, client, ctx, "team-a", "revision", "assistant", "kagent")
+	session, waiting := waitingTaskFixture(t, client)
+	_, err := client.ClaimSessionQuiescence(ctx)
+	require.ErrorIs(t, err, ErrNotFound, "the fixture's boundary is already suspended")
+
+	id := uuid.New()
+	require.NoError(t, client.ReserveSessionDispatch(ctx, session.Id, id, ""))
+	notAccepted, err := client.RevokeSessionDispatch(ctx, session.Id, id, "never-saved")
+	require.NoError(t, err)
+	require.True(t, notAccepted)
+
+	// A retry that reserves first keeps the runtime it woke.
+	retry := uuid.New()
+	require.NoError(t, client.ReserveSessionDispatch(ctx, session.Id, retry, ""))
+	_, err = client.ClaimSessionQuiescence(ctx)
+	require.ErrorIs(t, err, ErrNotFound, "a held dispatch blocks idle work")
+	revoked, err := client.RevokeSessionDispatch(ctx, session.Id, retry, "never-saved")
+	require.NoError(t, err)
+	require.True(t, revoked)
+
+	work, err := client.ClaimSessionQuiescence(ctx)
+	require.NoError(t, err)
+	require.Equal(t, session.Id, work.Session.Id)
+	require.Equal(t, string(waiting.ID), work.TaskID)
+	require.NoError(t, client.FinishSessionQuiescence(ctx, work, &SessionTaskSnapshot{Atespace: "team-a", URI: "s3://snapshots/again", Fidelity: "SNAPSHOT_FIDELITY_VOLUMES"}))
+	stored, err := client.GetSessionTask(ctx, session.Id, string(waiting.ID), nil)
+	require.NoError(t, err)
+	require.Equal(t, a2a.TaskStateInputRequired, stored.Status.State, "suspending again leaves the task as it was")
+	_, err = client.ClaimSessionQuiescence(ctx)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, client.ReserveSessionDispatch(ctx, session.Id, uuid.New(), ""))
+}
+
+// Idle work settled without a snapshot is not re-armed: a claim given up
+// because its runtime could not leave SUSPENDING would otherwise block the
+// Session again on every rejected send.
+func TestUnacceptedContinuationKeepsAbandonedIdleWorkSettled(t *testing.T) {
+	client := NewClient(setupTestDB(t), "public")
+	ctx := t.Context()
+	sessionFixture(t, client, ctx, "team-a", "revision", "assistant", "kagent")
+	session, _, err := client.CreateSession(ctx, newSessionRequest(uuid.NewString(), "assistant", "kagent", ""), uuid.NewString())
+	require.NoError(t, err)
+	session, err = markSessionReady(ctx, client, session.Id, "agent.example")
+	require.NoError(t, err)
+	task := newSessionTask(uuid.NewString(), "initial")
+	task.ContextID = session.ContextId
+	version, err := client.CreateRuntimeTask(ctx, session.Id, taskMutationHash("create"), task, "")
+	require.NoError(t, err)
+	task.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
+	version, err = client.UpdateSessionTask(ctx, session.Id, version, taskMutationHash("done"), task, task, "")
+	require.NoError(t, err)
+	require.NoError(t, client.SettleSessionTask(ctx, session.Id, string(task.ID), version))
+	work, err := client.ClaimSessionQuiescence(ctx)
+	require.NoError(t, err)
+	// Settle the claim without a snapshot, as giving up on a stuck suspension does.
+	_, err = client.db.Exec(ctx, `UPDATE session_task_event SET quiescence_pending = FALSE WHERE sequence = $1 AND quiescence_executor_id = $2`, work.Version, work.ExecutorID)
+	require.NoError(t, err)
+
+	id := uuid.New()
+	require.NoError(t, client.ReserveSessionDispatch(ctx, session.Id, id, ""))
+	notAccepted, err := client.RevokeSessionDispatch(ctx, session.Id, id, "never-saved")
+	require.NoError(t, err)
+	require.True(t, notAccepted)
+	_, err = client.ClaimSessionQuiescence(ctx)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestCheckpointPinsExpectedTaskWhileSnapshotIsPending(t *testing.T) {
 	client := NewClient(setupTestDB(t), "public")
 	ctx := t.Context()
