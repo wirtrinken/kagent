@@ -272,6 +272,8 @@ func (s *InteractionService) prepareTask(ctx context.Context, agent types.Namesp
 // on an ambiguous transport error, and no SQL lock is held during dispatch.
 // It waits at most wait for a busy Session, answering ErrSendNotAccepted after
 // it, or errSuspensionUnsettled when a claimed suspension was still the cause.
+// Running out of time while waiting forwards nothing, so it is a proven
+// rejection, including when the caller's own deadline ends first.
 func (s *InteractionService) reserveDispatch(ctx context.Context, sessionID, initialID string, wait time.Duration) (uuid.UUID, error) {
 	id := uuid.New()
 	deadline := time.Now().Add(wait)
@@ -296,7 +298,7 @@ func (s *InteractionService) reserveDispatch(ctx context.Context, sessionID, ini
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return uuid.Nil, ctx.Err()
+			return uuid.Nil, fmt.Errorf("%w: %w", ErrSendNotAccepted, ctx.Err())
 		case <-timer.C:
 		}
 	}

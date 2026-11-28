@@ -540,6 +540,7 @@ func (c *Client) LeaseScheduledRunExecutions(ctx context.Context, limit int) ([]
 // It requires an unexpired lease and a linked, pending execution. Once claimed,
 // later workers recover the task from history; they never resend an uncertain
 // dispatch. A crash before sending therefore waits for the execution deadline.
+// Only RequeueScheduledRunDispatch returns a claim, for a send proven unaccepted.
 func (c *Client) ClaimScheduledRunDispatch(ctx context.Context, lease ScheduledRunExecutionLease) error {
 	result, err := c.db.Exec(ctx, `
   UPDATE scheduled_run_execution SET state = 'SCHEDULED_RUN_EXECUTION_STATE_RUNNING'
@@ -549,6 +550,28 @@ func (c *Client) ClaimScheduledRunDispatch(ctx context.Context, lease ScheduledR
  `, lease.ExecutionID, lease.Token)
 	if err != nil {
 		return fmt.Errorf("claim scheduled dispatch: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// RequeueScheduledRunDispatch returns a claimed dispatch to PENDING after the
+// session service proved that the runtime never accepted its input: the dispatch
+// was revoked before any task was saved, so no task can appear for it later.
+// The next attempt waits until retryAt, never past the deadline, where ordinary
+// expiry applies. It requires the unexpired lease that claimed the dispatch and
+// releases it; a lost lease or a linked task returns ErrConflict.
+func (c *Client) RequeueScheduledRunDispatch(ctx context.Context, lease ScheduledRunExecutionLease, retryAt time.Time) error {
+	result, err := c.db.Exec(ctx, `
+  UPDATE scheduled_run_execution SET state = 'SCHEDULED_RUN_EXECUTION_STATE_PENDING',
+    next_attempt_at = LEAST($3::timestamptz, deadline), lease_token = NULL
+  WHERE id = $1 AND lease_token = $2 AND next_attempt_at > clock_timestamp()
+    AND state = 'SCHEDULED_RUN_EXECUTION_STATE_RUNNING' AND task_id IS NULL
+ `, lease.ExecutionID, lease.Token, retryAt)
+	if err != nil {
+		return fmt.Errorf("requeue scheduled dispatch: %w", err)
 	}
 	if result.RowsAffected() == 0 {
 		return ErrConflict

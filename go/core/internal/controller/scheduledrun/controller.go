@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	apiv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/api/v1"
 	"github.com/kagent-dev/kagent/go/core/internal/database"
 	"github.com/kagent-dev/kagent/go/core/internal/scheduling"
+	sessionsvc "github.com/kagent-dev/kagent/go/core/internal/service/session"
 	"github.com/kagent-dev/kagent/go/core/pkg/auth"
 	"github.com/kagent-dev/kagent/go/pkg/logging"
 )
@@ -22,6 +24,7 @@ import (
 type controllerStore interface {
 	ReserveScheduledRunExecutionSession(context.Context, uuid.UUID, string) (*apiv1.ScheduledRunExecution, error)
 	ClaimScheduledRunDispatch(context.Context, database.ScheduledRunExecutionLease) error
+	RequeueScheduledRunDispatch(context.Context, database.ScheduledRunExecutionLease, time.Time) error
 	LeaseScheduledRunExecutions(context.Context, int) ([]database.LeasedScheduledRunExecution, error)
 	UpdateScheduledRunExecution(context.Context, database.ScheduledRunExecutionLease, database.ScheduledRunExecutionProgress) error
 	GetSession(context.Context, string, string) (*apiv1.Session, error)
@@ -35,6 +38,7 @@ type controllerWorkflow interface {
 
 // Controller reconciles executions on every replica. SQL leases fence status
 // writes; a durable dispatch claim prevents resending after an uncertain result.
+// Only a send proven unaccepted returns to PENDING and is retried.
 type Controller struct {
 	store        controllerStore
 	workflow     controllerWorkflow
@@ -82,6 +86,10 @@ func (c *Controller) tick(ctx context.Context) error {
 			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			err := c.reconcile(attemptCtx, lease)
 			cancel()
+			if errors.Is(err, errDispatchRequeued) {
+				// The requeue already persisted the execution and ended the lease.
+				return
+			}
 			if err != nil && ctx.Err() == nil {
 				logging.FromContext(ctx).ErrorContext(ctx, "failed to advance scheduled execution", "execution_id", lease.Execution.GetId(), "error", err)
 			}
@@ -160,6 +168,7 @@ func (c *Controller) reconcile(ctx context.Context, leased database.LeasedSchedu
 		// stored outcome and never opens a stream to keep execution alive. A
 		// claimed send without a task ID remains uncertain until history appears
 		// or the deadline expires; sending again could duplicate native work.
+		// A send proven unaccepted was already returned to PENDING.
 		return nil
 	}
 	dispatchCtx, cancel := context.WithDeadline(ctx, execution.GetDeadline().AsTime())
@@ -191,9 +200,49 @@ func (c *Controller) reconcile(ctx context.Context, leased database.LeasedSchedu
 		if task, ok := event.(*a2atype.Task); ok {
 			observeTask(execution, task)
 		}
+		if errors.Is(err, sessionsvc.ErrSendNotAccepted) {
+			return c.requeue(ctx, leased)
+		}
 		return err
 	}
 	return nil
+}
+
+// errDispatchRequeued reports that reconcile returned the execution to PENDING
+// and persisted it; the lease is gone, so there is no progress left to record.
+var errDispatchRequeued = errors.New("scheduled dispatch was not accepted and is retried")
+
+// Retries of a send the runtime never accepted back off with the execution's
+// age, so a busy worker pool is polled often at first and gently later.
+const (
+	minDispatchRetryDelay = time.Second
+	maxDispatchRetryDelay = 30 * time.Second
+)
+
+// requeue retries a dispatch the session service proved unaccepted: it was
+// rejected before reservation or revoked before the runtime saved any task, so
+// resending cannot duplicate work. This is the common outcome of a send that
+// waited for a worker while the pool was full. Retries stop at the deadline,
+// where ordinary expiry applies.
+func (c *Controller) requeue(ctx context.Context, leased database.LeasedScheduledRunExecution) error {
+	execution := leased.Execution
+	delay := dispatchRetryDelay(time.Since(execution.GetCreatedAt().AsTime()))
+	// Persist even if the attempt's context ran out while waiting for a worker.
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.store.RequeueScheduledRunDispatch(persistCtx, leased.Lease, time.Now().Add(delay)); err != nil {
+		return fmt.Errorf("requeue unaccepted scheduled dispatch: %w", err)
+	}
+	execution.State = apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_PENDING
+	logging.FromContext(ctx).InfoContext(ctx, "scheduled dispatch was not accepted; retrying", "execution_id", execution.GetId(), "session_id", execution.GetSessionId(), "retry_after", delay)
+	return errDispatchRequeued
+}
+
+// dispatchRetryDelay is half the execution's age within the delay bounds,
+// jittered between half and all of that so simultaneous runs spread out.
+func dispatchRetryDelay(age time.Duration) time.Duration {
+	delay := min(max(age/2, minDispatchRetryDelay), maxDispatchRetryDelay)
+	return delay/2 + rand.N(delay/2+1)
 }
 
 // executionTask only reads persisted history. Once linked, the stored task ID

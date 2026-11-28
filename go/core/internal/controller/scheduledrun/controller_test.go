@@ -3,6 +3,7 @@ package scheduledrun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"testing"
 	"time"
@@ -356,4 +357,175 @@ type controllerHumanSession struct{}
 
 func (controllerHumanSession) Principal() auth.Principal {
 	return auth.Principal{ID: "owner", Claims: map[string]any{"control_plane": true}}
+}
+
+type dispatchTestStore struct {
+	controllerStore
+	session  *apiv1.Session
+	leased   []database.LeasedScheduledRunExecution
+	claims   int
+	requeued []time.Time
+	updates  []database.ScheduledRunExecutionProgress
+}
+
+func (s *dispatchTestStore) GetSession(context.Context, string, string) (*apiv1.Session, error) {
+	return s.session, nil
+}
+
+func (s *dispatchTestStore) LeaseScheduledRunExecutions(context.Context, int) ([]database.LeasedScheduledRunExecution, error) {
+	leased := s.leased
+	s.leased = nil
+	return leased, nil
+}
+
+func (s *dispatchTestStore) ClaimScheduledRunDispatch(context.Context, database.ScheduledRunExecutionLease) error {
+	s.claims++
+	return nil
+}
+
+func (s *dispatchTestStore) RequeueScheduledRunDispatch(_ context.Context, _ database.ScheduledRunExecutionLease, retryAt time.Time) error {
+	s.requeued = append(s.requeued, retryAt)
+	return nil
+}
+
+func (s *dispatchTestStore) UpdateScheduledRunExecution(_ context.Context, _ database.ScheduledRunExecutionLease, progress database.ScheduledRunExecutionProgress) error {
+	s.updates = append(s.updates, progress)
+	return nil
+}
+
+// dispatchTestGateway answers each send with the next queued outcome.
+type dispatchTestGateway struct {
+	a2asrv.RequestHandler
+	outcomes []error
+	sends    int
+}
+
+func (g *dispatchTestGateway) ListTasks(context.Context, *a2atype.ListTasksRequest) (*a2atype.ListTasksResponse, error) {
+	return &a2atype.ListTasksResponse{}, nil
+}
+
+func (g *dispatchTestGateway) SendStreamingMessage(_ context.Context, request *a2atype.SendMessageRequest) iter.Seq2[a2atype.Event, error] {
+	err := g.outcomes[g.sends]
+	g.sends++
+	return func(yield func(a2atype.Event, error) bool) {
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		yield(&a2atype.Task{ID: "task", ContextID: request.Message.ContextID, Status: a2atype.TaskStatus{State: a2atype.TaskStateWorking}}, nil)
+	}
+}
+
+func pendingDispatch(age, timeout time.Duration) database.LeasedScheduledRunExecution {
+	created := time.Now().Add(-age)
+	return database.LeasedScheduledRunExecution{Execution: &apiv1.ScheduledRunExecution{
+		Id: "execution", SessionId: "session", Prompt: "report",
+		State:     apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_PENDING,
+		CreatedAt: timestamppb.New(created), Deadline: timestamppb.New(created.Add(timeout)),
+	}}
+}
+
+func readyDispatchSession() *apiv1.Session {
+	return &apiv1.Session{
+		Id: "session", State: apiv1.RuntimeState_RUNTIME_STATE_READY, Operation: apiv1.RuntimeOperation_RUNTIME_OPERATION_NONE,
+		Agent: &apiv1.AgentProvenance{Ref: &apiv1.ResourceReference{Namespace: "team", Name: "assistant"}},
+	}
+}
+
+func TestControllerRetriesDispatchTheRuntimeNeverAccepted(t *testing.T) {
+	store := &dispatchTestStore{session: readyDispatchSession()}
+	gateway := &dispatchTestGateway{outcomes: []error{sessionsvc.ErrSendNotAccepted, nil}}
+	controller := NewController(store, nil, gateway, time.Second)
+
+	// The worker pool was full: the router gave up and the gateway revoked
+	// the dispatch before any task existed.
+	leased := pendingDispatch(20*time.Second, 15*time.Minute)
+	before := time.Now()
+	require.ErrorIs(t, controller.reconcile(t.Context(), leased), errDispatchRequeued)
+	require.Equal(t, apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_PENDING, leased.Execution.State)
+	require.Empty(t, leased.Execution.TaskId)
+	require.Len(t, store.requeued, 1)
+	require.WithinRange(t, store.requeued[0], before.Add(5*time.Second), time.Now().Add(10*time.Second))
+
+	// A worker frees up; the next lease sends the same input again.
+	require.NoError(t, controller.reconcile(t.Context(), leased))
+	require.Equal(t, 2, store.claims)
+	require.Equal(t, 2, gateway.sends)
+	require.Equal(t, apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_RUNNING, leased.Execution.State)
+	require.Equal(t, "task", leased.Execution.TaskId)
+	require.Len(t, store.requeued, 1)
+}
+
+// Every proven rejection retries, whatever ended the attempt: the session
+// service and the gateway report one only for a dispatch never reserved, or
+// revoked before the runtime saved anything.
+func TestControllerRetriesEveryProvenRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"attempt deadline while the session was busy", fmt.Errorf("%w: %w", sessionsvc.ErrSendNotAccepted, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &dispatchTestStore{session: readyDispatchSession()}
+			gateway := &dispatchTestGateway{outcomes: []error{tc.err}}
+			leased := pendingDispatch(time.Minute, 15*time.Minute)
+			require.ErrorIs(t, NewController(store, nil, gateway, time.Second).reconcile(t.Context(), leased), errDispatchRequeued)
+			require.Len(t, store.requeued, 1)
+		})
+	}
+}
+
+// What a send that may have been accepted returns. The proof of a rejection is
+// the gateway's revoke, not the kind of failure: a cancellation of an attempt
+// the runtime may have saved arrives as the A2A client's error for a
+// cancelled call, without KAGENT_SEND_NOT_ACCEPTED, and keeps the claim.
+func TestControllerNeverRetriesDispatchThatMayHaveBeenAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"lost connection", a2atype.ErrInternalError},
+		{"session conflict", a2atype.NewError(a2atype.ErrUnsupportedOperation, "resource conflict")},
+		// a2a-go maps gRPC Canceled to context.Canceled with the status message.
+		{"canceled after the runtime may have saved the input", a2atype.NewError(context.Canceled, "context canceled")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &dispatchTestStore{session: readyDispatchSession()}
+			gateway := &dispatchTestGateway{outcomes: []error{tc.err}}
+			leased := pendingDispatch(time.Minute, 15*time.Minute)
+			err := NewController(store, nil, gateway, time.Second).reconcile(t.Context(), leased)
+			require.ErrorIs(t, err, tc.err)
+			require.NotErrorIs(t, err, errDispatchRequeued)
+			require.Empty(t, store.requeued)
+			require.Equal(t, apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_RUNNING, leased.Execution.State)
+		})
+	}
+}
+
+func TestControllerTickLeavesRequeuedDispatchPersisted(t *testing.T) {
+	store := &dispatchTestStore{session: readyDispatchSession()}
+	store.leased = []database.LeasedScheduledRunExecution{pendingDispatch(time.Second, 15*time.Minute)}
+	gateway := &dispatchTestGateway{outcomes: []error{sessionsvc.ErrSendNotAccepted}}
+	require.NoError(t, NewController(store, nil, gateway, time.Second).tick(t.Context()))
+	require.Len(t, store.requeued, 1)
+	require.Empty(t, store.updates, "the requeue released the lease; a progress write would conflict")
+}
+
+func TestDispatchRetryDelayBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		age      time.Duration
+		min, max time.Duration
+	}{
+		{age: 0, min: minDispatchRetryDelay / 2, max: minDispatchRetryDelay},
+		{age: 10 * time.Second, min: 2500 * time.Millisecond, max: 5 * time.Second},
+		{age: 40 * time.Second, min: 10 * time.Second, max: 20 * time.Second},
+		{age: time.Hour, min: maxDispatchRetryDelay / 2, max: maxDispatchRetryDelay},
+	} {
+		for range 100 {
+			delay := dispatchRetryDelay(tc.age)
+			require.GreaterOrEqual(t, delay, tc.min, tc.age)
+			require.LessOrEqual(t, delay, tc.max, tc.age)
+		}
+	}
 }

@@ -12,6 +12,8 @@ import (
 	a2atype "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"go.opentelemetry.io/otel/metric/noop"
 	"k8s.io/apimachinery/pkg/types"
 
 	apia2a "github.com/kagent-dev/kagent/go/api/a2a"
@@ -399,4 +401,29 @@ func TestListTasksEndsPageBySize(t *testing.T) {
 	require.Len(t, second.Tasks, 1)
 	require.Equal(t, a2atype.TaskID("task-3"), second.Tasks[0].ID)
 	require.Empty(t, second.NextPageToken)
+}
+
+// A send that waits for a busy session forwards nothing. When the caller's own
+// deadline ends first, as the 10-second attempt of a scheduled run does before
+// the service's internal bound, that is the same proven rejection, so the run
+// is retried instead of timing out.
+func TestSendThatRunsOutOfTimeWhileWaitingIsNotAccepted(t *testing.T) {
+	store, session := lifecycleFixture(t)
+	actors := &lifecycleTestActors{actors: map[string]*ateapipb.Actor{}}
+	workflow := NewActorWorkflow(store, actors, make(chan struct{}, 1), time.Second, noop.NewMeterProvider())
+	session, err := workflow.Create(t.Context(), session)
+	require.NoError(t, err)
+	actors.setState(session, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+	// Another request holds the session's dispatch.
+	require.NoError(t, store.ReserveSessionDispatch(t.Context(), session.Id, uuid.New(), ""))
+	interactions := NewInteractionService(store, nil, NewService(store, serviceTestAuthorizer{}, workflow), false, false)
+	message := a2atype.NewMessage(a2atype.MessageRoleUser, a2atype.NewTextPart("again"))
+	message.ContextID = session.ContextId
+
+	ctx, cancel := context.WithTimeout(serviceTestContext("alice"), 300*time.Millisecond)
+	defer cancel()
+	_, err = interactions.PrepareSend(ctx, types.NamespacedName{Namespace: "team-a", Name: "assistant"}, &a2atype.SendMessageRequest{Message: message})
+	require.ErrorIs(t, err, ErrSendNotAccepted)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, a2atype.ErrorReason(a2atype.ErrUnsupportedOperation), a2atype.ErrorReason(err))
 }

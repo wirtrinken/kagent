@@ -262,6 +262,12 @@ func (a *lifecycleTestActors) DeleteActor(_ context.Context, atespace, name, uid
 	return nil
 }
 
+func (a *lifecycleTestActors) setState(session *apiv1.Session, state ateapipb.ActorState) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.actors[actorKey("team-a", substrate.ActorName(session.GetId()))].Status.State = state
+}
+
 func TestQuiesceRejectsWrongActorIdentity(t *testing.T) {
 	session := &apiv1.Session{Id: "session-1", PreparedRevision: "revision-1"}
 	store := &lifecycleTestStore{revision: &database.RuntimeRevision{ActorTemplateAtespace: "team-a"}}

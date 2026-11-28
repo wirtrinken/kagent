@@ -631,3 +631,54 @@ func TestScheduledDispatchClaimSurvivesLeaseReplacement(t *testing.T) {
 	require.Equal(t, apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_RUNNING, leases[0].Execution.State)
 	require.Empty(t, leases[0].Execution.TaskId)
 }
+
+func TestScheduledDispatchRequeueAfterProvenRejection(t *testing.T) {
+	db := setupTestDB(t)
+	client := NewClient(db, "public")
+	schedule, _ := createTestSchedule(t, client)
+	execution, err := client.TriggerScheduledRun(t.Context(), uuid.MustParse(schedule.Id), "alice", "requeue")
+	require.NoError(t, err)
+	_, err = client.ReserveScheduledRunExecutionSession(t.Context(), uuid.MustParse(execution.Id), "alice")
+	require.NoError(t, err)
+	leases, err := client.LeaseScheduledRunExecutions(t.Context(), 1)
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+	lease := leases[0].Lease
+	// Only the lease that claimed the dispatch may return it.
+	require.ErrorIs(t, client.RequeueScheduledRunDispatch(t.Context(), lease, time.Now()), ErrConflict)
+	require.NoError(t, client.ClaimScheduledRunDispatch(t.Context(), lease))
+	require.ErrorIs(t, client.RequeueScheduledRunDispatch(t.Context(), ScheduledRunExecutionLease{ExecutionID: lease.ExecutionID, Token: uuid.New()}, time.Now()), ErrConflict)
+
+	retryAt := time.Now().Add(time.Hour)
+	require.NoError(t, client.RequeueScheduledRunDispatch(t.Context(), lease, retryAt))
+	var state string
+	var nextAttempt, deadline time.Time
+	var leaseToken *uuid.UUID
+	require.NoError(t, db.QueryRow(t.Context(), `SELECT state, next_attempt_at, deadline, lease_token FROM scheduled_run_execution WHERE id = $1`, execution.Id).Scan(&state, &nextAttempt, &deadline, &leaseToken))
+	require.Equal(t, "SCHEDULED_RUN_EXECUTION_STATE_PENDING", state)
+	require.Nil(t, leaseToken)
+	require.True(t, nextAttempt.Equal(deadline), "a retry never waits past the deadline")
+	require.ErrorIs(t, client.RequeueScheduledRunDispatch(t.Context(), lease, retryAt), ErrConflict, "the lease ended")
+	leases, err = client.LeaseScheduledRunExecutions(t.Context(), 1)
+	require.NoError(t, err)
+	require.Empty(t, leases, "the retry waits for its backoff")
+
+	// The next lease may claim and send again.
+	_, err = db.Exec(t.Context(), "UPDATE scheduled_run_execution SET next_attempt_at = clock_timestamp() WHERE id = $1", execution.Id)
+	require.NoError(t, err)
+	leases, err = client.LeaseScheduledRunExecutions(t.Context(), 1)
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+	require.Equal(t, apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_PENDING, leases[0].Execution.State)
+	lease = leases[0].Lease
+	require.NoError(t, client.ClaimScheduledRunDispatch(t.Context(), lease))
+
+	// A dispatch linked to a task may have been accepted and is never returned.
+	require.NoError(t, client.UpdateScheduledRunExecution(t.Context(), lease, ScheduledRunExecutionProgress{State: apiv1.ScheduledRunExecutionState_SCHEDULED_RUN_EXECUTION_STATE_RUNNING, TaskID: "task"}))
+	_, err = db.Exec(t.Context(), "UPDATE scheduled_run_execution SET next_attempt_at = clock_timestamp() WHERE id = $1", execution.Id)
+	require.NoError(t, err)
+	leases, err = client.LeaseScheduledRunExecutions(t.Context(), 1)
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+	require.ErrorIs(t, client.RequeueScheduledRunDispatch(t.Context(), leases[0].Lease, time.Now()), ErrConflict)
+}
